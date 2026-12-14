@@ -1,8 +1,17 @@
 #include "mysql_result.hpp"
 
+#include <cstdint>
+
+#include <limits>
+
+#include "duckdb.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/types/datetime.hpp"
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include "mysql_connection.hpp"
 
@@ -51,13 +60,15 @@ static vector<LogicalType> CreateChunkTypes(vector<MySQLField> &fields, const My
 	return ltypes;
 }
 
-MySQLResult::MySQLResult(const std::string &query_p, MySQLStatementPtr stmt_p, MySQLTypeConfig type_config_p,
-                         const string &connection_string_p, unsigned long connection_id_p,
-                         MySQLResultStreaming streaming_p, idx_t affected_rows_p, vector<MySQLField> fields_p)
-    : query(query_p), stmt(std::move(stmt_p)), type_config(std::move(type_config_p)),
+MySQLResult::MySQLResult(optional_ptr<ClientContext> context_p, const std::string &query_p, MySQLStatementPtr stmt_p,
+                         MySQLTypeConfig type_config_p, const string &connection_string_p,
+                         unsigned long connection_id_p, MySQLResultStreaming streaming_p, idx_t affected_rows_p,
+                         vector<MySQLField> fields_p, MySQLResultStatementLifetime stmt_lifetime_p)
+    : context(context_p), query(query_p), stmt(std::move(stmt_p)), type_config(std::move(type_config_p)),
       connection_string(connection_string_p), connection_id(connection_id_p), streaming(streaming_p),
-      affected_rows(affected_rows_p), fields(std::move(fields_p)) {
+      affected_rows(affected_rows_p), fields(std::move(fields_p)), stmt_lifetime(stmt_lifetime_p) {
 	if (affected_rows != static_cast<idx_t>(-1)) {
+		this->exhausted = true;
 		return;
 	}
 	if (this->fields.empty()) {
@@ -73,8 +84,7 @@ MySQLResult::MySQLResult(const std::string &query_p, MySQLStatementPtr stmt_p, M
 
 	int res_bind = mysql_stmt_bind_result(stmt.get(), binds.data());
 	if (res_bind != 0) {
-		throw IOException("Failed to bind result set for MySQL query \"%s\": %s\n", query.c_str(),
-		                  mysql_stmt_error(stmt.get()));
+		throw IOException("Failed to bind result set for MySQL query: %s\n", mysql_stmt_error(stmt.get()));
 	}
 
 	auto ltypes = CreateChunkTypes(fields, type_config);
@@ -85,6 +95,9 @@ MySQLResult::~MySQLResult() {
 	bool stream_active = streaming == MySQLResultStreaming::ALLOW_STREAMING;
 	if (stream_active && !exhausted) {
 		TryCancelQuery();
+	}
+	if (stmt_lifetime == MySQLResultStatementLifetime::BORROWED) {
+		stmt.release();
 	}
 }
 
@@ -108,13 +121,61 @@ void MySQLResult::HandleTruncatedData() {
 		int res_fetch = mysql_stmt_fetch_column(stmt.get(), &b, static_cast<unsigned int>(i),
 		                                        static_cast<unsigned long>(f.bind_buffer.size()));
 		if (res_fetch != 0) {
-			throw IOException("Failed to re-fetch result field \"%s\" for MySQL query \"%s\": %s\n", f.name.c_str(),
-			                  query.c_str(), mysql_stmt_error(stmt.get()));
+			throw IOException("Failed to re-fetch result field \"%s\" for MySQL query: %s\n", f.name.c_str(),
+			                  mysql_stmt_error(stmt.get()));
 		}
 	}
 }
 
+void MySQLResult::Materialize() {
+	if (!context) {
+		throw InternalException("MySQLResult::Materialize called without a context");
+	}
+	if (exhausted) {
+		return;
+	}
+	auto collection = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(*context), data_chunk.GetTypes());
+	ColumnDataAppendState append_state;
+	collection->InitializeAppend(append_state);
+	try {
+		while (!exhausted) {
+			FetchChunk();
+			collection->Append(append_state, data_chunk);
+		}
+	} catch (...) {
+		// the remaining rows must be discarded from the connection before it can be used for other queries
+		TryCancelQuery();
+		mysql_stmt_free_result(stmt.get());
+		throw;
+	}
+	// reset to the initial state, so the first Next() call scans the first chunk
+	data_chunk.Reset();
+	row_idx = static_cast<idx_t>(-1);
+	materialized = std::move(collection);
+	materialized->InitializeScan(materialized_scan_state);
+	exhausted = materialized->Count() == 0;
+}
+
 DataChunk &MySQLResult::NextChunk() {
+	if (!materialized) {
+		FetchChunk();
+		return this->data_chunk;
+	}
+	this->row_idx = 0;
+	context->InterruptCheck();
+	materialized->Scan(materialized_scan_state, this->data_chunk);
+	materialized_rows_scanned += this->data_chunk.size();
+	if (materialized_rows_scanned >= materialized->Count()) {
+		this->exhausted = true;
+	}
+	return this->data_chunk;
+}
+
+void MySQLResult::FetchChunk() {
+	// the context is not available only for the health check queries
+	if (context) {
+		context->InterruptCheck();
+	}
 	this->data_chunk.Reset();
 	this->row_idx = 0;
 
@@ -129,7 +190,6 @@ DataChunk &MySQLResult::NextChunk() {
 	}
 
 	this->data_chunk.SetChildCardinality(r);
-	return this->data_chunk;
 }
 
 bool MySQLResult::Exhausted() {
@@ -156,7 +216,7 @@ bool MySQLResult::FetchNext() {
 				stmt_error = conn_err;
 			}
 		}
-		throw IOException("Failed to fetch result row for MySQL query \"%s\": %s\n", query.c_str(),
+		throw IOException("Failed to fetch result row for MySQL query: %s\n",
 		                  stmt_error ? stmt_error : "<unknown error>");
 	}
 
@@ -177,14 +237,13 @@ bool MySQLResult::Next() {
 
 void MySQLResult::CheckColumnIdx(idx_t col) {
 	if (col >= data_chunk.ColumnCount()) {
-		throw IOException("Column: %zu out of range of field count: %zu, MySQL query \"%s\"\n", col,
-		                  data_chunk.ColumnCount(), query.c_str());
+		throw IOException("Column: %zu out of range of field count: %zu\n", col, data_chunk.ColumnCount());
 	}
 }
 
 void MySQLResult::CheckNotNull(idx_t col) {
 	if (IsNull(col)) {
-		throw InternalException("Get called for a NULL value, column: %zu, MySQL query \"%s\"\n", col, query.c_str());
+		throw InternalException("Get called for a NULL value, column: %zu\n", col);
 	}
 }
 
@@ -197,8 +256,8 @@ string MySQLResult::GetString(idx_t col) {
 		string_t &st = data[row_idx];
 		return string(st.GetData(), st.GetSize());
 	}
-	throw InternalException("Get called for a String type, actual type: \"%s\", column: %zu, MySQL query \"%s\"\n",
-	                        f.duckdb_type.ToString(), col, query.c_str());
+	throw InternalException("Get called for a String type, actual type: \"%s\", column: %zu\n",
+	                        f.duckdb_type.ToString(), col);
 }
 
 int32_t MySQLResult::GetInt32(idx_t col) {
@@ -212,8 +271,8 @@ int32_t MySQLResult::GetInt32(idx_t col) {
 		uint32_t *data = FlatVector::GetDataMutable<uint32_t>(vec);
 		return static_cast<int32_t>(data[row_idx]);
 	}
-	throw InternalException("Get called for an Int32 type, actual type: \"%s\", column: %zu, MySQL query \"%s\"\n",
-	                        f.duckdb_type.ToString(), col, query.c_str());
+	throw InternalException("Get called for an Int32 type, actual type: \"%s\", column: %zu\n",
+	                        f.duckdb_type.ToString(), col);
 }
 
 int64_t MySQLResult::GetInt64(idx_t col) {
@@ -236,8 +295,8 @@ int64_t MySQLResult::GetInt64(idx_t col) {
 			return atoll(st.GetData());
 		}
 	}
-	throw InternalException("Get called for an Int64 type, actual type: \"%s\", column: %zu, MySQL query \"%s\"\n",
-	                        f.duckdb_type.ToString(), col, query.c_str());
+	throw InternalException("Get called for an Int64 type, actual type: \"%s\", column: %zu\n",
+	                        f.duckdb_type.ToString(), col);
 }
 
 bool MySQLResult::IsNull(idx_t col) {
@@ -248,11 +307,16 @@ bool MySQLResult::IsNull(idx_t col) {
 
 idx_t MySQLResult::AffectedRows() {
 	if (affected_rows == idx_t(-1)) {
-		throw InternalException("MySQLResult::AffectedRows called for result "
-		                        "that didn't affect any rows, query \"%s\"\n",
-		                        query.c_str());
+		throw InternalException("MySQLResult::AffectedRows called for result that didn't affect any rows");
 	}
 	return affected_rows;
+}
+
+int64_t MySQLResult::AffectedRowsSigned() {
+	if (affected_rows > (std::numeric_limits<int64_t>::max)()) {
+		return -1;
+	}
+	return static_cast<int64_t>(affected_rows);
 }
 
 const vector<MySQLField> &MySQLResult::Fields() {
@@ -260,17 +324,10 @@ const vector<MySQLField> &MySQLResult::Fields() {
 }
 
 bool MySQLResult::TryCancelQuery() {
-	if (connection_string.empty()) {
+	if (!context) {
 		return false;
 	}
-	try {
-		auto con = MySQLConnection::Open(type_config, connection_string, "");
-		string kill_query = "KILL QUERY " + to_string(connection_id);
-		con.Execute(kill_query);
-		return true;
-	} catch (std::exception &) {
-		return false;
-	}
+	return MySQLConnection::TryCancelQuery(*context, type_config, connection_string, connection_id);
 }
 
 // MySQL TIME values may range from '-838:59:59' to '838:59:59'
